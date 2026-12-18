@@ -60,7 +60,7 @@
 #define OMNI_MAINTAINED_CONVROT_DEQUANT_WG_SIZE 1
 #define OMNI_MAINTAINED_CONVROT_QUANT_WG_SIZE 1
 #define OMNI_MAINTAINED_INT8_DEQUANT_ELEMENTS_PER_WI 32
-#define OMNI_MAINTAINED_SILU_MUL_ELEMENTS_PER_WI 1
+#define OMNI_MAINTAINED_SILU_MUL_ELEMENTS_PER_WI 8
 #define OMNI_MAINTAINED_INT8_TENSORWISE_VEC 8
 #define OMNI_MAINTAINED_KITCHEN_ROPE_PAIR_SAME_SHAPE 1
 #define OMNI_MAINTAINED_KITCHEN_ROPE_PAIR_WG_SIZE 32
@@ -176,7 +176,7 @@
 namespace omni_xpu {
 namespace tuning {
 
-inline constexpr const char* policy_manifest_sha256 = "2511b2084d08213a48b647cd531545e326b61eb7c430425061173468cfddb290";
+inline constexpr const char* policy_manifest_sha256 = "1e7b71e8f0abf867bffe017eed6aa152f0b3938097cf56fc63576b2814f1cf09";
 inline constexpr const char* build_tuning_policy_id =
     OMNI_BUILD_TUNING_POLICY_ID;
 

@@ -203,10 +203,15 @@ def get_core_aot_compile_args(xpu_target):
         raise RuntimeError(
             f"Unsupported core AOT target {xpu_target!r}; supported targets: {supported}"
         )
+    backend_opt = f"-device {xpu_target}"
+    if xpu_target == "dg2":
+        backend_opt = (
+            "-device dg2 -options -ze-intel-enable-auto-large-GRF-mode"
+        )
     return [
         "-fsycl-targets=spir64_gen",
         "-Xsycl-target-backend",
-        f"-device {xpu_target}",
+        backend_opt,
         "-DOMNI_XPU_CORE_AOT=1",
     ]
 

@@ -174,7 +174,7 @@ struct B580H3VaeD64S1797CandidatePolicy : B580KernelPolicy {
     static constexpr int h3_vae_d64_s1797_kv_tile = 64;
 };
 
-inline constexpr const char* policy_manifest_sha256 = "2511b2084d08213a48b647cd531545e326b61eb7c430425061173468cfddb290";
+inline constexpr const char* policy_manifest_sha256 = "1e7b71e8f0abf867bffe017eed6aa152f0b3938097cf56fc63576b2814f1cf09";
 
 inline constexpr const char* kernel_policy_id(
         BmgKernelProfile profile) {

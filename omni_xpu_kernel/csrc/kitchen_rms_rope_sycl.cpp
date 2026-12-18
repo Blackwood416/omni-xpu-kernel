@@ -39,7 +39,7 @@ struct RmsRowDivider {
 #endif
 
 
-#if defined(OMNI_XPU_ARCH_BMG)
+#if defined(OMNI_XPU_ARCH_BMG) || defined(OMNI_XPU_ARCH_DG2)
 static_assert(
     OMNI_H3_RMS_ROPE_FAST_REDUCE == 0 ||
         OMNI_H3_RMS_ROPE_FAST_REDUCE == 1,
@@ -171,7 +171,7 @@ void check_freqs(
                 "freqs_cis does not contain enough rotary pairs");
 }
 
-#if defined(OMNI_XPU_ARCH_BMG)
+#if defined(OMNI_XPU_ARCH_BMG) || defined(OMNI_XPU_ARCH_DG2)
 bool is_minimax_h3_rms_rope_contract(
     const torch::Tensor& q,
     const torch::Tensor& k,
@@ -337,7 +337,9 @@ void launch_minimax_h3_rms_rope(
     utils::submit_kernel(
         cgf, q.device(), "kitchen_rms_rope_h3_cached_input_bmg");
 }
+#endif
 
+#if defined(OMNI_XPU_ARCH_BMG)
 void launch_minimax_h3_rms_rope_b580(
     const torch::Tensor& q,
     const torch::Tensor& k,
@@ -483,6 +485,17 @@ bool use_b580_h3_rms_rope(const torch::Tensor& q) {
 }
 #endif
 
+bool qwen_d128_tensor_valid(const torch::Tensor& t) {
+    if (t.size(3) != 128 || t.stride(3) != 1 || t.stride(0) <= 0) {
+        return false;
+    }
+    const bool seq_head_layout =
+        t.stride(2) == 128 && t.stride(1) >= t.size(2) * 128;
+    const bool head_seq_layout =
+        t.stride(1) == 128 && t.stride(2) >= t.size(1) * 128;
+    return seq_head_layout || head_seq_layout;
+}
+
 bool use_qwen_d128_rms_rope(
     const torch::Tensor& q,
     const torch::Tensor& k,
@@ -493,12 +506,8 @@ bool use_qwen_d128_rms_rope(
     if (inplace || rot_dim != 128 ||
         q.scalar_type() != torch::kBFloat16 ||
         freqs.scalar_type() != torch::kFloat32 ||
-        q.sizes() != k.sizes() || q.size(3) != 128 ||
-        q.stride(3) != 1 || k.stride(3) != 1 ||
-        q.stride(2) != 128 || k.stride(2) != 128 ||
-        q.stride(1) < q.size(2) * 128 ||
-        k.stride(1) < k.size(2) * 128 ||
-        q.stride(0) <= 0 || k.stride(0) <= 0) {
+        q.size(0) != k.size(0) ||
+        !qwen_d128_tensor_valid(q) || !qwen_d128_tensor_valid(k)) {
         return false;
     }
     // Explicit profile overrides remain a way to exercise the generic route.
@@ -517,7 +526,7 @@ bool use_qwen_d128_rms_rope(
     return true;
 }
 
-template <typename Index, bool SinglePowerOfTwoBatch, bool SplitHalf>
+template <typename Index, bool SinglePowerOfTwoBatch, bool SameShape, bool SplitHalf>
 void launch_qwen_d128_rms_rope_indexed(
     const torch::Tensor& q,
     const torch::Tensor& k,
@@ -527,24 +536,30 @@ void launch_qwen_d128_rms_rope_indexed(
     torch::Tensor& q_out,
     torch::Tensor& k_out,
     float epsilon) {
-    const int64_t sequence = q.size(1);
-    const int64_t heads = q.size(2);
+    const int64_t q_d1 = q.size(1);
+    const int64_t q_d2 = q.size(2);
+    const int64_t k_d1 = k.size(1);
+    const int64_t k_d2 = k.size(2);
     constexpr int64_t dim = 128;
     constexpr int subgroup_size = 32;
     constexpr int rows_per_workgroup = 4;
     constexpr int workgroup_size = subgroup_size * rows_per_workgroup;
-    const int64_t rows = q.size(0) * sequence * heads;
-    if (rows == 0) return;
+    const int64_t q_rows = q.size(0) * q_d1 * q_d2;
+    const int64_t k_rows = SameShape ? q_rows : (k.size(0) * k_d1 * k_d2);
+    const int64_t total_rows = q_rows + k_rows;
+    if (total_rows == 0) return;
     const auto fm = freq_meta(freqs);
     const auto qm = tensor_meta(q, q_out);
     const auto km = tensor_meta(k, k_out);
     const bool contiguous_sources = q.is_contiguous() && k.is_contiguous();
     int head_shift = 0;
-    for (int64_t value = heads; value > 1; value >>= 1) ++head_shift;
+    for (int64_t value = q_d2; value > 1; value >>= 1) ++head_shift;
     // Reuse Torch's exact host-precomputed divider for bounded row indices.
     // uint64_t retains ordinary division for tensors outside its uint32 range.
-    const RmsRowDivider<Index> head_divider(static_cast<Index>(heads));
-    const RmsRowDivider<Index> sequence_divider(static_cast<Index>(sequence));
+    const RmsRowDivider<Index> q_d2_divider(static_cast<Index>(q_d2));
+    const RmsRowDivider<Index> q_d1_divider(static_cast<Index>(q_d1));
+    const RmsRowDivider<Index> k_d2_divider(static_cast<Index>(k_d2));
+    const RmsRowDivider<Index> k_d1_divider(static_cast<Index>(k_d1));
     const auto* qp = reinterpret_cast<const bf16*>(q.data_ptr());
     const auto* kp = reinterpret_cast<const bf16*>(k.data_ptr());
     auto* qop = reinterpret_cast<bf16*>(q_out.data_ptr());
@@ -553,30 +568,32 @@ void launch_qwen_d128_rms_rope_indexed(
     const auto* ksp = k_scale.data_ptr<float>();
     const auto* fp = freqs.data_ptr<float>();
     const size_t global_size = static_cast<size_t>(
-        (2 * rows + rows_per_workgroup - 1) / rows_per_workgroup * workgroup_size);
+        (total_rows + rows_per_workgroup - 1) / rows_per_workgroup * workgroup_size);
     utils::submit_kernel([&](sycl::handler& handler) {
         handler.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(global_size),
                               sycl::range<1>(workgroup_size)),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(subgroup_size)]] {
                 const int64_t global_row = item.get_global_id(0) / subgroup_size;
-                if (global_row >= 2 * rows) return;
+                if (global_row >= total_rows) return;
                 const auto sg = item.get_sub_group();
                 const int lane = sg.get_local_linear_id();
-                const bool key = global_row >= rows;
-                const int64_t row = key ? global_row - rows : global_row;
+                const bool key = global_row >= q_rows;
+                const int64_t row = key ? global_row - q_rows : global_row;
                 int64_t batch, token, head;
-                if constexpr (SinglePowerOfTwoBatch) {
+                if constexpr (SinglePowerOfTwoBatch && SameShape) {
                     const Index index = static_cast<Index>(row);
                     batch = 0;
-                    head = index & static_cast<Index>(heads - 1);
+                    head = index & static_cast<Index>(q_d2 - 1);
                     token = index >> head_shift;
                 } else {
-                    const auto head_index = head_divider.divmod(static_cast<Index>(row));
-                    const auto token_index = sequence_divider.divmod(head_index.div);
-                    batch = static_cast<int64_t>(token_index.div);
-                    token = static_cast<int64_t>(token_index.mod);
-                    head = static_cast<int64_t>(head_index.mod);
+                    const auto& d2_div = (SameShape || !key) ? q_d2_divider : k_d2_divider;
+                    const auto& d1_div = (SameShape || !key) ? q_d1_divider : k_d1_divider;
+                    const auto d2_index = d2_div.divmod(static_cast<Index>(row));
+                    const auto d1_index = d1_div.divmod(d2_index.div);
+                    batch = static_cast<int64_t>(d1_index.div);
+                    token = static_cast<int64_t>(d1_index.mod);
+                    head = static_cast<int64_t>(d2_index.mod);
                 }
                 const auto meta = key ? km : qm;
                 const int64_t source_base = contiguous_sources ? row * dim :
@@ -659,27 +676,32 @@ void launch_qwen_d128_rms_rope(
     torch::Tensor& q_out,
     torch::Tensor& k_out,
     float epsilon) {
-    const int64_t rows = q.size(0) * q.size(1) * q.size(2);
-    if (rows == 0) return;
-    // Torch's fast uint32 divider requires each dividend <= INT32_MAX.
-    // Select by that arithmetic range, without restricting B, L or H.
+    const int64_t q_rows = q.size(0) * q.size(1) * q.size(2);
+    const int64_t k_rows = k.size(0) * k.size(1) * k.size(2);
+    const int64_t max_rows = std::max(q_rows, k_rows);
+    if (q_rows == 0 && k_rows == 0) return;
+    const bool same_shape = q.sizes() == k.sizes();
     const int64_t heads = q.size(2);
-    // A single batch with any power-of-two head count needs only shifts/masks.
-    // This is an arithmetic specialization, not a whitelist of model shapes.
-    const bool shift_indexing = q.size(0) == 1 && (heads & (heads - 1)) == 0;
-    if (rows <= INT32_MAX) {
-        if (shift_indexing) {
-            launch_qwen_d128_rms_rope_indexed<uint32_t, true, SplitHalf>(
+    const bool shift_indexing = same_shape && q.size(0) == 1 && (heads & (heads - 1)) == 0;
+    if (max_rows <= INT32_MAX) {
+        if (!same_shape) {
+            launch_qwen_d128_rms_rope_indexed<uint32_t, false, false, SplitHalf>(
+                q, k, freqs, q_scale, k_scale, q_out, k_out, epsilon);
+        } else if (shift_indexing) {
+            launch_qwen_d128_rms_rope_indexed<uint32_t, true, true, SplitHalf>(
                 q, k, freqs, q_scale, k_scale, q_out, k_out, epsilon);
         } else {
-            launch_qwen_d128_rms_rope_indexed<uint32_t, false, SplitHalf>(
+            launch_qwen_d128_rms_rope_indexed<uint32_t, false, true, SplitHalf>(
                 q, k, freqs, q_scale, k_scale, q_out, k_out, epsilon);
         }
+    } else if (!same_shape) {
+        launch_qwen_d128_rms_rope_indexed<uint64_t, false, false, SplitHalf>(
+            q, k, freqs, q_scale, k_scale, q_out, k_out, epsilon);
     } else if (shift_indexing) {
-        launch_qwen_d128_rms_rope_indexed<uint64_t, true, SplitHalf>(
+        launch_qwen_d128_rms_rope_indexed<uint64_t, true, true, SplitHalf>(
             q, k, freqs, q_scale, k_scale, q_out, k_out, epsilon);
     } else {
-        launch_qwen_d128_rms_rope_indexed<uint64_t, false, SplitHalf>(
+        launch_qwen_d128_rms_rope_indexed<uint64_t, false, true, SplitHalf>(
             q, k, freqs, q_scale, k_scale, q_out, k_out, epsilon);
     }
 }
@@ -930,15 +952,18 @@ std::tuple<torch::Tensor, torch::Tensor> rms_kitchen_rope(
 
     auto q_out = inplace ? q : torch::empty(q.sizes(), q.options());
     auto k_out = inplace ? k : torch::empty(k.sizes(), k.options());
-#if defined(OMNI_XPU_ARCH_BMG)
+#if defined(OMNI_XPU_ARCH_BMG) || defined(OMNI_XPU_ARCH_DG2)
     if (is_minimax_h3_rms_rope_contract(
             q, k, freqs_cis, q_scale, k_scale, rot_dim,
             split_half, inplace)) {
+#if defined(OMNI_XPU_ARCH_BMG)
         if (use_b580_h3_rms_rope(q)) {
             launch_minimax_h3_rms_rope_b580(
                 q, k, freqs_cis, q_scale, k_scale,
                 static_cast<float>(epsilon));
-        } else {
+        } else
+#endif
+        {
             launch_minimax_h3_rms_rope(
                 q, k, freqs_cis, q_scale, k_scale,
                 static_cast<float>(epsilon));

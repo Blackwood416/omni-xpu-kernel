@@ -51,6 +51,20 @@ std::tuple<torch::Tensor, torch::Tensor> quantize_int8_rowwise_fused(torch::Tens
 torch::Tensor fused_scaleback(torch::Tensor gemm_result, torch::Tensor x_scale,
                               torch::Tensor w_scale, std::optional<torch::Tensor> bias,
                               int64_t out_dtype_code);
+#if defined(OMNI_XPU_ARCH_DG2)
+bool can_use_dg2_esimd_int8_gemm(
+    int64_t m, int64_t k, int64_t n,
+    bool has_residual,
+    int out_dtype_code);
+void launch_dg2_esimd_int8_gemm(
+    const torch::Tensor& x_int8,
+    const torch::Tensor& x_scale,
+    const torch::Tensor& weight,
+    const torch::Tensor& weight_scale,
+    const torch::Tensor& bias_f32,
+    int out_dtype_code,
+    torch::Tensor& output);
+#endif
 
 namespace {
 
@@ -782,6 +796,21 @@ torch::Tensor int8_linear_prequantized_impl(
     }
 #endif
 
+#if defined(OMNI_XPU_ARCH_DG2)
+    if (can_use_dg2_esimd_int8_gemm(
+            m, k, n, has_residual, static_cast<int>(out_dtype_code))) {
+        if (!output_opt.has_value()) {
+            output = torch::empty(
+                {m, n},
+                torch::TensorOptions().dtype(out_dtype).device(x_int8.device()));
+        }
+        launch_dg2_esimd_int8_gemm(
+            x_int8, x_scale, weight, weight_scale, bias_f32,
+            static_cast<int>(out_dtype_code), output);
+        return output.reshape(out_sizes);
+    }
+#endif
+
     sycl::queue& queue = omni_xpu::utils::get_queue(x_int8.device());
     auto state = get_or_create_int8_scaled_primitive(
         m, k, n, static_cast<int>(out_dtype_code), has_bias, has_residual,
@@ -955,6 +984,21 @@ std::tuple<torch::Tensor, torch::Tensor> int8_linear_pair_prequantized(
             torch::empty(output_sizes, options),
         };
     }
+
+#if defined(OMNI_XPU_ARCH_DG2)
+    if (can_use_dg2_esimd_int8_gemm(
+            m, k, n, has_residual, static_cast<int>(out_dtype_code))) {
+        if (!output_opt.has_value()) {
+            output = torch::empty(
+                {m, n},
+                torch::TensorOptions().dtype(out_dtype).device(x_int8.device()));
+        }
+        launch_dg2_esimd_int8_gemm(
+            x_int8, x_scale, weight, weight_scale, bias_f32,
+            static_cast<int>(out_dtype_code), output);
+        return output.reshape(out_sizes);
+    }
+#endif
 
     sycl::queue& queue = omni_xpu::utils::get_queue(x_int8.device());
     auto state = get_or_create_int8_pair_primitive(

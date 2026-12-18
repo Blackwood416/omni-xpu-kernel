@@ -86,6 +86,26 @@ ESIMD_INLINE simd<float, 64> dpas8x8(const simd<float, 64>& c,
   return dpas<8, 8, float>(c, b, a);
 }
 
+template <typename ElemT>
+ESIMD_INLINE simd<uint32_t, 64> packKChunkFromRows(simd<ElemT, 128>& rows) {
+  auto rows_u32 = rows.template bit_cast_view<uint32_t>();
+  simd<uint32_t, 64> words;
+#pragma unroll
+  for (int dp = 0; dp < 8; dp++) {
+    words.template select<8, 1>(dp * 8) = rows_u32.template select<8, 8>(dp);
+  }
+  return words;
+}
+
+template <typename ElemT>
+ESIMD_INLINE simd<uint32_t, 8> packVHalfFromRows(const simd<ElemT, 8>& lo,
+                                                 const simd<ElemT, 8>& hi) {
+  simd<ElemT, 16> interleaved;
+  interleaved.template select<8, 2>(0) = lo;
+  interleaved.template select<8, 2>(1) = hi;
+  return interleaved.template bit_cast_view<uint32_t>();
+}
+
 // ---------------------------------------------------------------------------
 // Kernel 0: pack Q into the DPAS A-operand layout.
 // Grid: (headQ * qTiles * WG) threads, WG=32. Each thread owns RPT query
@@ -124,11 +144,10 @@ ESIMD_INLINE void packQDg2(
                              ? (static_cast<size_t>(headIdx) * qLen + qrow)
                              : (static_cast<size_t>(qrow) * headQ + headIdx)) *
                             128;
-#pragma unroll
-      for (int c = 0; c < DCHUNKS; c++) {
-        qrows.template select<16, 1>(r * 128 + c * 16) =
-            block_load<ElemT, 16>(qp + c * 16, overaligned_tag<16>{});
-      }
+      qrows.template select<64, 1>(r * 128) =
+          block_load<ElemT, 64>(qp, overaligned_tag<16>{});
+      qrows.template select<64, 1>(r * 128 + 64) =
+          block_load<ElemT, 64>(qp + 64, overaligned_tag<16>{});
     }
   }
 #pragma unroll
@@ -183,45 +202,32 @@ ESIMD_INLINE void packKvDg2(
 #pragma unroll
     for (int g = lid / 4; g < KG; g += WG / 4) {
       const int c0 = (lid % 4) * 2;
+      simd<ElemT, 128> rows0 = 0;
+      simd<ElemT, 128> rows1 = 0;
 #pragma unroll
-      for (int cc = 0; cc < 2; cc++) {
-        const int c = c0 + cc;
-        simd<ElemT, 128> rows = 0;
-#pragma unroll
-        for (int r = 0; r < 8; r++) {
-          const int row = kvBase + g * 8 + r;
-          simd<ElemT, 16> chunk = 0;
-          if (row < static_cast<int>(kvLen)) {
-            const size_t kOff =
-                bhld ? (static_cast<size_t>(headIdx) * kvLen + row)
-                     : (static_cast<size_t>(row) * headKv + headIdx);
-            chunk = block_load<ElemT, 16>(
-                reinterpret_cast<const ElemT*>(kState) +
-                    kOff * 128 + c * 16,
-                overaligned_tag<16>{});
-          }
-          rows.template select<16, 1>(r * 16) = chunk;
+      for (int r = 0; r < 8; r++) {
+        const int row = kvBase + g * 8 + r;
+        if (row < static_cast<int>(kvLen)) {
+          const size_t kOff =
+              bhld ? (static_cast<size_t>(headIdx) * kvLen + row)
+                   : (static_cast<size_t>(row) * headKv + headIdx);
+          simd<ElemT, 32> chunk = block_load<ElemT, 32>(
+              reinterpret_cast<const ElemT*>(kState) + kOff * 128 + c0 * 16,
+              overaligned_tag<16>{});
+          rows0.template select<16, 1>(r * 16) = chunk.template select<16, 1>(0);
+          rows1.template select<16, 1>(r * 16) = chunk.template select<16, 1>(16);
         }
-        simd<uint32_t, 64> words;
-#pragma unroll
-        for (int dp = 0; dp < 8; dp++) {
-#pragma unroll
-          for (int r = 0; r < 8; r++) {
-            const ElemT loVal = static_cast<ElemT>(rows[r * 16 + 2 * dp]);
-            const ElemT hiVal = static_cast<ElemT>(rows[r * 16 + 2 * dp + 1]);
-            const uint32_t lo =
-                static_cast<uint32_t>(sycl::bit_cast<uint16_t>(loVal));
-            const uint32_t hi =
-                static_cast<uint32_t>(sycl::bit_cast<uint16_t>(hiVal));
-            words[dp * 8 + r] = lo | (hi << 16);
-          }
-        }
-        block_store<uint32_t, 64>(
-            reinterpret_cast<uint32_t*>(packedK) + tileKOff +
-                (g * DCHUNKS + c) * 64,
-            words,
-            overaligned_tag<16>{});
       }
+      block_store<uint32_t, 64>(
+          reinterpret_cast<uint32_t*>(packedK) + tileKOff +
+              (g * DCHUNKS + c0) * 64,
+          packKChunkFromRows(rows0),
+          overaligned_tag<16>{});
+      block_store<uint32_t, 64>(
+          reinterpret_cast<uint32_t*>(packedK) + tileKOff +
+              (g * DCHUNKS + c0 + 1) * 64,
+          packKChunkFromRows(rows1),
+          overaligned_tag<16>{});
     }
   }
 
@@ -231,47 +237,32 @@ ESIMD_INLINE void packKvDg2(
     for (int pair = lid; pair < VP; pair += WG) {
       const int row0 = kvBase + pair * 2;
       const int row1 = row0 + 1;
+      simd<ElemT, 128> v0 = 0;
+      simd<ElemT, 128> v1 = 0;
+      if (row0 < static_cast<int>(kvLen)) {
+        const size_t vOff0 =
+            bhld ? (static_cast<size_t>(headIdx) * kvLen + row0)
+                 : (static_cast<size_t>(row0) * headKv + headIdx);
+        const ElemT* vp0 = reinterpret_cast<const ElemT*>(vState) + vOff0 * 128;
+        v0.template select<64, 1>(0) = block_load<ElemT, 64>(vp0, overaligned_tag<16>{});
+        v0.template select<64, 1>(64) = block_load<ElemT, 64>(vp0 + 64, overaligned_tag<16>{});
+      }
+      if (row1 < static_cast<int>(kvLen)) {
+        const size_t vOff1 =
+            bhld ? (static_cast<size_t>(headIdx) * kvLen + row1)
+                 : (static_cast<size_t>(row1) * headKv + headIdx);
+        const ElemT* vp1 = reinterpret_cast<const ElemT*>(vState) + vOff1 * 128;
+        v1.template select<64, 1>(0) = block_load<ElemT, 64>(vp1, overaligned_tag<16>{});
+        v1.template select<64, 1>(64) = block_load<ElemT, 64>(vp1 + 64, overaligned_tag<16>{});
+      }
 #pragma unroll
       for (int c = 0; c < DCHUNKS; c++) {
-        simd<ElemT, 16> lo = 0;
-        simd<ElemT, 16> hi = 0;
-        if (row0 < static_cast<int>(kvLen)) {
-          const size_t vOff0 =
-              bhld ? (static_cast<size_t>(headIdx) * kvLen + row0)
-                   : (static_cast<size_t>(row0) * headKv + headIdx);
-          lo = block_load<ElemT, 16>(
-              reinterpret_cast<const ElemT*>(vState) +
-                  vOff0 * 128 + c * 16,
-              overaligned_tag<16>{});
-        }
-        if (row1 < static_cast<int>(kvLen)) {
-          const size_t vOff1 =
-              bhld ? (static_cast<size_t>(headIdx) * kvLen + row1)
-                   : (static_cast<size_t>(row1) * headKv + headIdx);
-          hi = block_load<ElemT, 16>(
-              reinterpret_cast<const ElemT*>(vState) +
-                  vOff1 * 128 + c * 16,
-              overaligned_tag<16>{});
-        }
 #pragma unroll
         for (int h = 0; h < 2; h++) {
-          simd<ElemT, 16> loHalf = 0;
-          simd<ElemT, 16> hiHalf = 0;
-          for (int i = 0; i < 8; i++) {
-            loHalf[i] = lo[8 * h + i];
-            hiHalf[i] = hi[8 * h + i];
-          }
-          simd<uint32_t, 8> w;
-#pragma unroll
-          for (int i = 0; i < 8; i++) {
-            const uint32_t a =
-                static_cast<uint32_t>(sycl::bit_cast<uint16_t>(
-                    static_cast<ElemT>(loHalf[i])));
-            const uint32_t b =
-                static_cast<uint32_t>(sycl::bit_cast<uint16_t>(
-                    static_cast<ElemT>(hiHalf[i])));
-            w[i] = a | (b << 16);
-          }
+          const int off = c * 16 + h * 8;
+          simd<uint32_t, 8> w = packVHalfFromRows<ElemT>(
+              v0.template select<8, 1>(off),
+              v1.template select<8, 1>(off));
           block_store<uint32_t, 8>(
               reinterpret_cast<uint32_t*>(packedV) + tileVOff +
                   ((pair / 8) * DCHUNKS + c) * 2 * 64 + h * 64 +
@@ -343,8 +334,21 @@ ESIMD_INLINE void attnDg2(
   const int lid = static_cast<int>(ndi.get_local_linear_id());
   const int nTiles = (static_cast<int>(kvLen) + BN - 1) / BN;
   const int qTiles = (static_cast<int>(qLen) + QGRP - 1) / QGRP;
-  const int headIdx = gid / qTiles;
-  const int qTile = gid % qTiles;
+  // Pair gid and gid+32 (co-resident on the same DG2 Xe-core sharing L1) onto
+  // adjacent qTiles of the SAME headIdx so both WGs share packedK/packedV in L1.
+  int logicalGid = gid;
+  if constexpr (!FUSED) {
+    const int totalWgs = static_cast<int>(headQ) * qTiles;
+    const int pairBase = (gid >> 6) << 6;
+    if (qTiles >= 2 && pairBase + 64 <= totalWgs) {
+      const int inPair = gid & 63;
+      const int xe = inPair & 31;
+      const int slot = inPair >> 5;
+      logicalGid = pairBase + (xe << 1) + slot;
+    }
+  }
+  const int headIdx = logicalGid / qTiles;
+  const int qTile = logicalGid % qTiles;
   const int qrowBase = qTile * QGRP + lid * RPT;
 
   slm_init(SLM_TOTAL);
@@ -355,27 +359,44 @@ ESIMD_INLINE void attnDg2(
   // QK DPAS A operand (4 rows x 16 k) is a contiguous 64-element block per
   // chunk instead of 64 cross-stride selects (VTune: "Other" instructions
   // were 60% of the attn kernel).
-  simd<ElemT, RPT * DCHUNKS * 16> qChunkAll = 0;
+  simd<ElemT, FUSED ? (RPT * DCHUNKS * 16) : 1> qChunkAll = 0;
+  if constexpr (FUSED) {
 #pragma unroll
-  for (int r = 0; r < RPT; r++) {
-    const int qrow = qrowBase + r;
-    if (qrow < static_cast<int>(qLen)) {
-      const ElemT* qp = reinterpret_cast<const ElemT*>(qState) +
-                        (bhld
-                             ? (static_cast<size_t>(headIdx) * qLen + qrow)
-                             : (static_cast<size_t>(qrow) * headQ + headIdx)) *
-                            128;
+    for (int r = 0; r < RPT; r++) {
+      const int qrow = qrowBase + r;
+      if (qrow < static_cast<int>(qLen)) {
+        const ElemT* qp = reinterpret_cast<const ElemT*>(qState) +
+                          (bhld
+                               ? (static_cast<size_t>(headIdx) * qLen + qrow)
+                               : (static_cast<size_t>(qrow) * headQ + headIdx)) *
+                              128;
+        simd<ElemT, 64> qlo = block_load<ElemT, 64>(qp, overaligned_tag<16>{});
+        simd<ElemT, 64> qhi = block_load<ElemT, 64>(qp + 64, overaligned_tag<16>{});
 #pragma unroll
-      for (int c = 0; c < DCHUNKS; c++) {
-        qChunkAll.template select<16, 1>(c * RPT * 16 + r * 16) =
-            block_load<ElemT, 16>(qp + c * 16, overaligned_tag<16>{});
+        for (int c = 0; c < 4; c++) {
+          qChunkAll.template select<16, 1>(c * RPT * 16 + r * 16) =
+              qlo.template select<16, 1>(c * 16);
+          qChunkAll.template select<16, 1>((c + 4) * RPT * 16 + r * 16) =
+              qhi.template select<16, 1>(c * 16);
+        }
       }
     }
   }
 
   float mArr[RPT];
   float lArr[RPT];
-  simd<float, RPT * 128> acc = 0;
+  // For !FUSED (RPT=8), store the 8x128 FP32 accumulator as 16 independent
+  // 8x8 DPAS blocks (accBlk[h] = d-columns [h*8 .. h*8+7]) so S*V runs
+  // dpas8x8 directly in place with zero pack/unpack MOVs and zero extra
+  // accumulator GRFs. FUSED (RPT=4) keeps flat row-major acc.
+  simd<float, FUSED ? (RPT * 128) : 1> acc = 0;
+  simd<float, 64> accBlk[FUSED ? 1 : 16];
+  if constexpr (!FUSED) {
+#pragma unroll
+    for (int h = 0; h < 16; h++) {
+      accBlk[h] = 0;
+    }
+  }
   // pChunk holds only the PG kv-row groups; QK writes scaled scores here,
   // softmax converts/exp2s in place, and S*V reads the same 16-kv-row A
   // operand for every d chunk.
@@ -491,28 +512,55 @@ ESIMD_INLINE void attnDg2(
         }
       } else {
       const size_t tkOff = tileKOff + static_cast<size_t>(t) * BN * 64;
-#pragma unroll
-      for (int i = 0; i < BN / 32; i++) {
-        simd<uint32_t, 64> words = block_load<uint32_t, 64>(
-            reinterpret_cast<const uint32_t*>(packedK) + tkOff +
-                (lid * (BN / 32) + i) * 64,
-            overaligned_tag<16>{});
-        slm_block_store(
-            KSTAGE + (lid * (BN / 32) + i) * 64 * 4,
-            words,
-            overaligned_tag<16>{});
-      }
       const size_t tvOff = tileVOff + static_cast<size_t>(t) * BN * 64;
-#pragma unroll
-      for (int i = 0; i < BN / 32; i++) {
-        simd<uint32_t, 64> words = block_load<uint32_t, 64>(
-            reinterpret_cast<const uint32_t*>(packedV) + tvOff +
-                (lid * (BN / 32) + i) * 64,
+      // Issue all 4 global block loads in flight before SLM stores to overlap
+      // L1/L2 latency (pChunkAll is dead here, so zero extra peak GRFs).
+      if constexpr (BN == 64) {
+        const size_t kBase = tkOff + static_cast<size_t>(lid) * 2 * 64;
+        const size_t vBase = tvOff + static_cast<size_t>(lid) * 2 * 64;
+        simd<uint32_t, 64> k0 = block_load<uint32_t, 64>(
+            reinterpret_cast<const uint32_t*>(packedK) + kBase,
+            overaligned_tag<16>{});
+        simd<uint32_t, 64> k1 = block_load<uint32_t, 64>(
+            reinterpret_cast<const uint32_t*>(packedK) + kBase + 64,
+            overaligned_tag<16>{});
+        simd<uint32_t, 64> v0 = block_load<uint32_t, 64>(
+            reinterpret_cast<const uint32_t*>(packedV) + vBase,
+            overaligned_tag<16>{});
+        simd<uint32_t, 64> v1 = block_load<uint32_t, 64>(
+            reinterpret_cast<const uint32_t*>(packedV) + vBase + 64,
             overaligned_tag<16>{});
         slm_block_store(
-            VSTAGE + (lid * (BN / 32) + i) * 64 * 4,
-            words,
-            overaligned_tag<16>{});
+            KSTAGE + (lid * 2 + 0) * 64 * 4, k0, overaligned_tag<16>{});
+        slm_block_store(
+            KSTAGE + (lid * 2 + 1) * 64 * 4, k1, overaligned_tag<16>{});
+        slm_block_store(
+            VSTAGE + (lid * 2 + 0) * 64 * 4, v0, overaligned_tag<16>{});
+        slm_block_store(
+            VSTAGE + (lid * 2 + 1) * 64 * 4, v1, overaligned_tag<16>{});
+      } else {
+#pragma unroll
+        for (int i = 0; i < BN / 32; i++) {
+          simd<uint32_t, 64> words = block_load<uint32_t, 64>(
+              reinterpret_cast<const uint32_t*>(packedK) + tkOff +
+                  (lid * (BN / 32) + i) * 64,
+              overaligned_tag<16>{});
+          slm_block_store(
+              KSTAGE + (lid * (BN / 32) + i) * 64 * 4,
+              words,
+              overaligned_tag<16>{});
+        }
+#pragma unroll
+        for (int i = 0; i < BN / 32; i++) {
+          simd<uint32_t, 64> words = block_load<uint32_t, 64>(
+              reinterpret_cast<const uint32_t*>(packedV) + tvOff +
+                  (lid * (BN / 32) + i) * 64,
+              overaligned_tag<16>{});
+          slm_block_store(
+              VSTAGE + (lid * (BN / 32) + i) * 64 * 4,
+              words,
+              overaligned_tag<16>{});
+        }
       }
       }
     }
@@ -523,6 +571,11 @@ ESIMD_INLINE void attnDg2(
     }
 
     // ---- QK^T: BN scores per query row (kept in registers) ----
+    const bool fullKvTile = (t * BN + BN <= static_cast<int>(kvLen));
+    const size_t qPackBase =
+        (static_cast<size_t>(headIdx) * qTiles + qTile) * WG + lid;
+    const ElemT* pqPtr =
+        reinterpret_cast<const ElemT*>(packedQ) + qPackBase * (RPT * 128);
 #pragma unroll
     for (int g = 0; g < KG; g++) {
       simd<float, 64> c64 = 0;
@@ -533,33 +586,33 @@ ESIMD_INLINE void attnDg2(
           a.template select<RPT * 16, 1>(0) =
               qChunkAll.template select<RPT * 16, 1>(c * RPT * 16);
         } else {
-          const size_t qPackBase =
-              (static_cast<size_t>(headIdx) * qTiles + qTile) * WG + lid;
-          a = block_load<ElemT, 128>(
-              reinterpret_cast<const ElemT*>(packedQ) +
-                  qPackBase * (RPT * 128) + c * 128,
-              overaligned_tag<16>{});
+          a = block_load<ElemT, 128>(pqPtr + c * 128, overaligned_tag<16>{});
         }
         simd<uint32_t, 64> braw = slm_block_load<uint32_t, 64>(
             KSTAGE + (g * DCHUNKS + c) * 64 * 4, overaligned_tag<16>{});
         c64 = dpas8x8<ElemT>(c64, braw, a);
       }
+      c64 *= SCALE;
+      if (!fullKvTile) {
+        const int baseJ = t * BN + g * 8;
+        if (baseJ >= static_cast<int>(kvLen)) {
+          c64 = MASKED_SCORE;
+        } else if (baseJ + 8 > static_cast<int>(kvLen)) {
+          const int validCols = static_cast<int>(kvLen) - baseJ;
+#pragma unroll
+          for (int i = 0; i < 8; i++) {
+            if (i >= validCols) {
+              c64.template select<RPT, 8>(i) = MASKED_SCORE;
+            }
+          }
+        }
+      }
+      simd<ElemT, 64> s64 = convert<ElemT>(c64);
+      const int pOff = (g / 2) * RPT * 16 + (g % 2) * 8;
 #pragma unroll
       for (int r = 0; r < RPT; r++) {
-        simd<ElemT, 8> srow;
-#pragma unroll
-        for (int i = 0; i < 8; i++) {
-          const int j = g * 8 + i;
-          float s = static_cast<float>(c64[r * 8 + i]) * SCALE;
-          if (t * BN + j >= static_cast<int>(kvLen)) {
-            s = MASKED_SCORE;
-          }
-          srow[i] = static_cast<ElemT>(s);
-        }
-        // Store scores chunk-major directly in pChunk: [j/16][r][j%16].
-        // For a fixed kv-group g the 8 scores are contiguous in j%16.
-        pChunkAll.template select<8, 1>((g / 2) * RPT * 16 + r * 16 +
-                                        (g % 2) * 8) = srow;
+        pChunkAll.template select<8, 1>(pOff + r * 16) =
+            s64.template select<8, 1>(r * 8);
       }
     }
 
@@ -618,6 +671,9 @@ ESIMD_INLINE void attnDg2(
 
     if (!svOnly) {
       // ---- Two-pass softmax per row (scores/P share pChunk) ----
+      // Using mNew = max(oldM, mTile) keeps every exponent <= 0 (zero fp32
+      // overflow risk), eliminates rescaleCur multiply, and skips the 128-elem
+      // acc rescale on ~80%+ of tiles where mTile <= oldM.
 #pragma unroll
       for (int r = 0; r < RPT; r++) {
         simd<float, BN> svec = 0;
@@ -627,40 +683,40 @@ ESIMD_INLINE void attnDg2(
               pChunkAll.template select<16, 1>(p * RPT * 16 + r * 16);
           svec.template select<16, 1>(p * 16) = convert<float>(sh);
         }
-        // Vector max reduction instead of BN scalar compares.
         const float mTile = __ESIMD_NS::detail::reduce<
             float, float, BN,
             __ESIMD_NS::detail::esimd_apply_reduced_max>(svec);
-        // Stable online update: never exponentiate a positive difference.
-        // If the new tile lowers the row max, scale this tile's p/l by
-        // exp(m_new - m_old) (<=1); if it raises the max, scale the previous
-        // accumulator/l by exp(m_old - m_new) (<=1). Every rescale is <=1,
-        // so large score spans cannot overflow fp32.
         const float oldM = mArr[r];
-        float rescalePrev = 1.0f;
-        float rescaleCur = 1.0f;
-        if (mTile > oldM) {
-          rescalePrev = __ESIMD_NS::exp2<float, 1>(
-              simd<float, 1>((oldM - mTile) * LOG2E))[0];
-        } else if (mTile < oldM) {
-          rescaleCur = __ESIMD_NS::exp2<float, 1>(
-              simd<float, 1>((mTile - oldM) * LOG2E))[0];
-        }
-        float lTile = 0.0f;
-        svec = (svec - mTile) * LOG2E;
+        const float mNew = mTile > oldM ? mTile : oldM;
+        svec = (svec - mNew) * LOG2E;
         simd<float, BN> pvec = __ESIMD_NS::exp2<float, BN>(svec);
+        const float lTile = __ESIMD_NS::detail::reduce<
+            float, float, BN, __ESIMD_NS::detail::esimd_apply_sum>(pvec);
 #pragma unroll
         for (int p = 0; p < PG; p++) {
-          simd<float, 16> p16 = pvec.template select<16, 1>(p * 16);
-          simd<ElemT, 16> ph = convert<ElemT>(p16 * rescaleCur);
-          lTile += __ESIMD_NS::detail::reduce<
-              float, float, 16, __ESIMD_NS::detail::esimd_apply_sum>(p16);
-          pChunkAll.template select<16, 1>(p * RPT * 16 + r * 16) = ph;
+          pChunkAll.template select<16, 1>(p * RPT * 16 + r * 16) =
+              convert<ElemT>(pvec.template select<16, 1>(p * 16).read());
         }
-        lArr[r] = lArr[r] * rescalePrev + lTile * rescaleCur;
-        mArr[r] = mTile > oldM ? mTile : oldM;
-        acc.template select<128, 1>(r * 128) =
-            acc.template select<128, 1>(r * 128) * rescalePrev;
+        if (mTile > oldM) {
+          const float rescalePrev = (t > 0)
+              ? __ESIMD_NS::exp2<float, 1>(simd<float, 1>((oldM - mTile) * LOG2E))[0]
+              : 0.0f;
+          lArr[r] = lArr[r] * rescalePrev + lTile;
+          mArr[r] = mTile;
+          if (t > 0) {
+            if constexpr (!FUSED) {
+#pragma unroll
+              for (int h = 0; h < 16; h++) {
+                accBlk[h].template select<8, 1>(r * 8) *= rescalePrev;
+              }
+            } else {
+              acc.template select<128, 1>(r * 128) =
+                  acc.template select<128, 1>(r * 128) * rescalePrev;
+            }
+          }
+        } else {
+          lArr[r] += lTile;
+        }
       }
     } else {
       // S*V isolation test: zero p so the DPAS output is 0.
@@ -671,48 +727,65 @@ ESIMD_INLINE void attnDg2(
     }
 
     // ---- S*V: accumulator in registers, rescaled before this loop ----
-#pragma unroll
-    for (int c = 0; c < DCHUNKS; c++) {
-      // fp16 accumulator (ExecutionSize=8, fp16 C) is rejected by dpas.hpp:
-      // with N=8 only fp32 C is supported; N=16 supports fp16 C but is
-      // numerically wrong on A770 (see the skill negative result). fp32 C
-      // is therefore the only valid A770 form.
-      simd<float, 64> accH0 = 0;
-      simd<float, 64> accH1 = 0;
-#pragma unroll
-      for (int r = 0; r < RPT; r++) {
-        if (!svRegAcc) {
-          accH0.template select<8, 1>(r * 8) =
-              acc.template select<8, 1>(r * 128 + c * 16);
-          accH1.template select<8, 1>(r * 8) =
-              acc.template select<8, 1>(r * 128 + c * 16 + 8);
-        }
-      }
+    if constexpr (!FUSED) {
+      // In-place DPAS layout: accBlk[h] (h = c*2 + half) directly feeds
+      // dpas8x8 with zero pack/unpack MOVs, zero extra accumulator GRFs,
+      // and 16 independent DPAS chains per p-group.
 #pragma unroll
       for (int p = 0; p < PG; p++) {
         simd<ElemT, 128> a;
         if (svConstA) {
           a = static_cast<ElemT>(1);
         } else {
-          a.template select<RPT * 16, 1>(0) =
-              pChunkAll.template select<RPT * 16, 1>(p * RPT * 16);
+          a = pChunkAll.template select<128, 1>(p * 128);
         }
-        simd<uint32_t, 64> b0 = slm_block_load<uint32_t, 64>(
-            VSTAGE + ((p * DCHUNKS + c) * 2) * 64 * 4,
-            overaligned_tag<16>{});
-        simd<uint32_t, 64> b1 = slm_block_load<uint32_t, 64>(
-            VSTAGE + ((p * DCHUNKS + c) * 2 + 1) * 64 * 4,
-            overaligned_tag<16>{});
-        accH0 = dpas8x8<ElemT>(accH0, b0, a);
-        accH1 = dpas8x8<ElemT>(accH1, b1, a);
-      }
 #pragma unroll
-      for (int r = 0; r < RPT; r++) {
-        if (!svRegAcc) {
-          acc.template select<8, 1>(r * 128 + c * 16) =
-              accH0.template select<8, 1>(r * 8);
-          acc.template select<8, 1>(r * 128 + c * 16 + 8) =
-              accH1.template select<8, 1>(r * 8);
+        for (int h = 0; h < 16; h++) {
+          simd<uint32_t, 64> b = slm_block_load<uint32_t, 64>(
+              VSTAGE + (p * 16 + h) * 64 * 4, overaligned_tag<16>{});
+          accBlk[h] = dpas8x8<ElemT>(accBlk[h], b, a);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int c = 0; c < DCHUNKS; c++) {
+        simd<float, 64> accH0 = 0;
+        simd<float, 64> accH1 = 0;
+#pragma unroll
+        for (int r = 0; r < RPT; r++) {
+          if (!svRegAcc) {
+            accH0.template select<8, 1>(r * 8) =
+                acc.template select<8, 1>(r * 128 + c * 16);
+            accH1.template select<8, 1>(r * 8) =
+                acc.template select<8, 1>(r * 128 + c * 16 + 8);
+          }
+        }
+#pragma unroll
+        for (int p = 0; p < PG; p++) {
+          simd<ElemT, 128> a;
+          if (svConstA) {
+            a = static_cast<ElemT>(1);
+          } else {
+            a.template select<RPT * 16, 1>(0) =
+                pChunkAll.template select<RPT * 16, 1>(p * RPT * 16);
+          }
+          simd<uint32_t, 64> b0 = slm_block_load<uint32_t, 64>(
+              VSTAGE + ((p * DCHUNKS + c) * 2) * 64 * 4,
+              overaligned_tag<16>{});
+          simd<uint32_t, 64> b1 = slm_block_load<uint32_t, 64>(
+              VSTAGE + ((p * DCHUNKS + c) * 2 + 1) * 64 * 4,
+              overaligned_tag<16>{});
+          accH0 = dpas8x8<ElemT>(accH0, b0, a);
+          accH1 = dpas8x8<ElemT>(accH1, b1, a);
+        }
+#pragma unroll
+        for (int r = 0; r < RPT; r++) {
+          if (!svRegAcc) {
+            acc.template select<8, 1>(r * 128 + c * 16) =
+                accH0.template select<8, 1>(r * 8);
+            acc.template select<8, 1>(r * 128 + c * 16 + 8) =
+                accH1.template select<8, 1>(r * 8);
+          }
         }
       }
     }
@@ -727,31 +800,67 @@ ESIMD_INLINE void attnDg2(
       dbg[5500 + r] = mArr[r];
       dbg[5504 + r] = lArr[r];
     }
-    for (int i = 0; i < 128; i++) {
-      dbg[5508 + i] = acc[i];
+    if constexpr (!FUSED) {
+      for (int h = 0; h < 16; h++) {
+        for (int i = 0; i < 8; i++) {
+          dbg[5508 + h * 8 + i] = accBlk[h][i];
+        }
+      }
+    } else {
+      for (int i = 0; i < 128; i++) {
+        dbg[5508 + i] = acc[i];
+      }
     }
   }
+  const float* alphaBase = normAlpha + static_cast<size_t>(headIdx) * 128;
+  if constexpr (!FUSED) {
 #pragma unroll
-  for (int r = 0; r < RPT; r++) {
-    const int qrow = qrowBase + r;
-    if (qrow < static_cast<int>(qLen)) {
-      const float* alphaBase =
-          normAlpha + static_cast<size_t>(headIdx) * 128;
-      ElemT* op = reinterpret_cast<ElemT*>(out) +
-                  (static_cast<size_t>(qrow) * headQ + headIdx) * 128;
+    for (int r = 0; r < RPT; r++) {
+      const int qrow = qrowBase + r;
+      if (qrow < static_cast<int>(qLen)) {
+        const float invL = 1.0f / lArr[r];
+        ElemT* op = reinterpret_cast<ElemT*>(out) +
+                    (static_cast<size_t>(qrow) * headQ + headIdx) * 128;
 #pragma unroll
-      for (int c = 0; c < DCHUNKS; c++) {
-        simd<float, 16> outv =
-            acc.template select<16, 1>(r * 128 + c * 16);
-        simd<float, 16> alpha =
-            block_load<float, 16>(alphaBase + c * 16, overaligned_tag<16>{});
-        outv = outv * (1.0f / lArr[r]) * alpha;
-        if constexpr (IsFp16V3<ElemT>::value) {
-          outv.merge(65504.0f, outv > 65504.0f);
-          outv.merge(-65504.0f, outv < -65504.0f);
+        for (int c = 0; c < DCHUNKS; c++) {
+          simd<float, 16> outv;
+          outv.template select<8, 1>(0) =
+              accBlk[c * 2].template select<8, 1>(r * 8);
+          outv.template select<8, 1>(8) =
+              accBlk[c * 2 + 1].template select<8, 1>(r * 8);
+          simd<float, 16> alpha =
+              block_load<float, 16>(alphaBase + c * 16, overaligned_tag<16>{});
+          outv = outv * invL * alpha;
+          if constexpr (IsFp16V3<ElemT>::value) {
+            outv.merge(65504.0f, outv > 65504.0f);
+            outv.merge(-65504.0f, outv < -65504.0f);
+          }
+          block_store<ElemT, 16>(
+              op + c * 16, convert<ElemT>(outv), overaligned_tag<16>{});
         }
-        block_store<ElemT, 16>(
-            op + c * 16, simd<ElemT, 16>(outv), overaligned_tag<16>{});
+      }
+    }
+  } else {
+#pragma unroll
+    for (int r = 0; r < RPT; r++) {
+      const int qrow = qrowBase + r;
+      if (qrow < static_cast<int>(qLen)) {
+        ElemT* op = reinterpret_cast<ElemT*>(out) +
+                    (static_cast<size_t>(qrow) * headQ + headIdx) * 128;
+#pragma unroll
+        for (int c = 0; c < DCHUNKS; c++) {
+          simd<float, 16> outv =
+              acc.template select<16, 1>(r * 128 + c * 16);
+          simd<float, 16> alpha =
+              block_load<float, 16>(alphaBase + c * 16, overaligned_tag<16>{});
+          outv = outv * (1.0f / lArr[r]) * alpha;
+          if constexpr (IsFp16V3<ElemT>::value) {
+            outv.merge(65504.0f, outv > 65504.0f);
+            outv.merge(-65504.0f, outv < -65504.0f);
+          }
+          block_store<ElemT, 16>(
+              op + c * 16, simd<ElemT, 16>(outv), overaligned_tag<16>{});
+        }
       }
     }
   }

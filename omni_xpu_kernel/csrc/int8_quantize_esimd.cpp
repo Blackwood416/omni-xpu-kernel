@@ -159,7 +159,7 @@ void quantize_int8_rowwise_kernel(
     utils::submit_kernel(cgf, device, "quantize_int8_rowwise_sg2pass");
 }
 
-#if defined(OMNI_XPU_ARCH_PTL_H) || defined(OMNI_XPU_ARCH_BMG)
+#if defined(OMNI_XPU_ARCH_PTL_H) || defined(OMNI_XPU_ARCH_BMG) || defined(OMNI_XPU_ARCH_DG2)
 #if OMNI_ROWQ_VECTOR_WIDTH_OVERRIDE > 0
 #define OMNI_ROWQ_VECTOR_WIDTH(DEFAULT_VALUE) \
     OMNI_ROWQ_VECTOR_WIDTH_OVERRIDE
@@ -240,8 +240,15 @@ struct RowwiseQuantizeBooguFFNDownPTLConfig {
 };
 #endif
 
-#if defined(OMNI_XPU_ARCH_BMG)
-// Existing Z-Image and Krea2 BMG BF16 routes use exact workflow shapes.
+#if defined(OMNI_XPU_ARCH_BMG) || defined(OMNI_XPU_ARCH_DG2)
+#if defined(OMNI_XPU_ARCH_DG2)
+constexpr int kDg2ZImageDownSg = 16;
+constexpr int kDg2Krea2DownSg = 16;
+#else
+constexpr int kDg2ZImageDownSg = 20;
+constexpr int kDg2Krea2DownSg = 32;
+#endif
+// Existing Z-Image and Krea2 BMG/DG2 BF16 routes use workflow shapes.
 // Z-Image produces M=4096 and M=4128 at K=3840 and K=10240; Krea2 produces
 // M=4192 at K=6144 and K=16384.
 // Process-isolated continuous benchmarks selected VEC8/SG16 for K=3840,
@@ -288,7 +295,7 @@ struct RowwiseQuantizeZImageBMGConfig {
     static constexpr int ImageRows = 4096;
     static constexpr int JointRows = 4128;
     static constexpr int SubgroupSize = 32;
-    static constexpr int SubgroupsPerRow = OMNI_ROWQ_SUBGROUPS_PER_ROW(20);
+    static constexpr int SubgroupsPerRow = OMNI_ROWQ_SUBGROUPS_PER_ROW(kDg2ZImageDownSg);
     static constexpr int WorkgroupSize = SubgroupSize * SubgroupsPerRow;
     static constexpr int VectorWidth = OMNI_ROWQ_VECTOR_WIDTH(8);
 };
@@ -306,7 +313,7 @@ struct RowwiseQuantizeKrea2FFNDownBMGConfig {
     static constexpr int Columns = 16384;
     static constexpr int Rows = 4192;
     static constexpr int SubgroupSize = 32;
-    static constexpr int SubgroupsPerRow = OMNI_ROWQ_SUBGROUPS_PER_ROW(32);
+    static constexpr int SubgroupsPerRow = OMNI_ROWQ_SUBGROUPS_PER_ROW(kDg2Krea2DownSg);
     static constexpr int WorkgroupSize = SubgroupSize * SubgroupsPerRow;
     static constexpr int VectorWidth = OMNI_ROWQ_VECTOR_WIDTH(8);
 };
@@ -526,6 +533,13 @@ void fused_silu_mul_kernel(
 ) {
     constexpr int WG = 256;
     constexpr int VEC = OMNI_SILU_MUL_ELEMENTS_PER_WI;
+    using Vector = sycl::vec<InputT, VEC>;
+    const bool use_vec =
+        VEC > 1 &&
+        numel % VEC == 0 &&
+        reinterpret_cast<uintptr_t>(input1) % alignof(Vector) == 0 &&
+        reinterpret_cast<uintptr_t>(input2) % alignof(Vector) == 0 &&
+        reinterpret_cast<uintptr_t>(output) % alignof(Vector) == 0;
     const int64_t work_items = (numel + VEC - 1) / VEC;
     const int64_t global_items = ((work_items + WG - 1) / WG) * WG;
 
@@ -535,8 +549,21 @@ void fused_silu_mul_kernel(
                 sycl::range<1>(static_cast<size_t>(global_items)),
                 sycl::range<1>(WG)),
             [=](sycl::nd_item<1> item) {
-                const int64_t base =
-                    static_cast<int64_t>(item.get_global_linear_id()) * VEC;
+                const int64_t lid = static_cast<int64_t>(item.get_global_linear_id());
+                if (use_vec) {
+                    if (lid < work_items) {
+                        const Vector v1 = reinterpret_cast<const Vector*>(input1)[lid];
+                        const Vector v2 = reinterpret_cast<const Vector*>(input2)[lid];
+                        Vector out;
+#pragma unroll
+                        for (int i = 0; i < VEC; ++i) {
+                            out[i] = static_cast<InputT>(silu_mul_rounded(v1[i], v2[i]));
+                        }
+                        reinterpret_cast<Vector*>(output)[lid] = out;
+                    }
+                    return;
+                }
+                const int64_t base = lid * VEC;
                 #pragma unroll
                 for (int i = 0; i < VEC; ++i) {
                     const int64_t index = base + i;
@@ -912,7 +939,7 @@ std::tuple<torch::Tensor, torch::Tensor> quantize_int8_rowwise_fused(
                 reinterpret_cast<int8_t*>(output.data_ptr()),
                 scales.data_ptr<float>(), M, x.device());
         } else {
-#elif defined(OMNI_XPU_ARCH_BMG)
+#elif defined(OMNI_XPU_ARCH_BMG) || defined(OMNI_XPU_ARCH_DG2)
         if (M >= RowwiseQuantizeH3HiddenBMGConfig::MinimumRows &&
             K == RowwiseQuantizeH3HiddenBMGConfig::Columns) {
             quantize_int8_rowwise_large_ptl_kernel<
@@ -929,25 +956,43 @@ std::tuple<torch::Tensor, torch::Tensor> quantize_int8_rowwise_fused(
                 reinterpret_cast<int8_t*>(output.data_ptr()),
                 scales.data_ptr<float>(), M, x.device(),
                 "quantize_int8_rowwise_h3_large_bmg");
-        } else if ((M == RowwiseQuantizeZImageHiddenBMGConfig::ImageRows ||
-             M == RowwiseQuantizeZImageHiddenBMGConfig::JointRows) &&
-            K == RowwiseQuantizeZImageHiddenBMGConfig::Columns) {
+        } else if ((
+#if defined(OMNI_XPU_ARCH_DG2)
+                       M >= 1024
+#else
+                       M == RowwiseQuantizeZImageHiddenBMGConfig::ImageRows ||
+                       M == RowwiseQuantizeZImageHiddenBMGConfig::JointRows
+#endif
+                   ) &&
+                   K == RowwiseQuantizeZImageHiddenBMGConfig::Columns) {
             quantize_int8_rowwise_large_ptl_kernel<
                 bf16, RowwiseQuantizeZImageHiddenBMGConfig>(
                 reinterpret_cast<const bf16*>(x.data_ptr()),
                 reinterpret_cast<int8_t*>(output.data_ptr()),
                 scales.data_ptr<float>(), M, x.device(),
                 "quantize_int8_rowwise_large_bmg");
-        } else if ((M == RowwiseQuantizeZImageBMGConfig::ImageRows ||
-             M == RowwiseQuantizeZImageBMGConfig::JointRows) &&
-            K == RowwiseQuantizeZImageBMGConfig::Columns) {
+        } else if ((
+#if defined(OMNI_XPU_ARCH_DG2)
+                       M >= 1024
+#else
+                       M == RowwiseQuantizeZImageBMGConfig::ImageRows ||
+                       M == RowwiseQuantizeZImageBMGConfig::JointRows
+#endif
+                   ) &&
+                   K == RowwiseQuantizeZImageBMGConfig::Columns) {
             quantize_int8_rowwise_large_ptl_kernel<
                 bf16, RowwiseQuantizeZImageBMGConfig>(
                 reinterpret_cast<const bf16*>(x.data_ptr()),
                 reinterpret_cast<int8_t*>(output.data_ptr()),
                 scales.data_ptr<float>(), M, x.device(),
                 "quantize_int8_rowwise_large_bmg");
-        } else if (M == RowwiseQuantizeKrea2BMGConfig::Rows &&
+        } else if ((
+#if defined(OMNI_XPU_ARCH_DG2)
+                       M >= 1024
+#else
+                       M == RowwiseQuantizeKrea2BMGConfig::Rows
+#endif
+                   ) &&
                    K == RowwiseQuantizeKrea2BMGConfig::Columns) {
             quantize_int8_rowwise_large_ptl_kernel<
                 bf16, RowwiseQuantizeKrea2BMGConfig>(
@@ -955,7 +1000,13 @@ std::tuple<torch::Tensor, torch::Tensor> quantize_int8_rowwise_fused(
                 reinterpret_cast<int8_t*>(output.data_ptr()),
                 scales.data_ptr<float>(), M, x.device(),
                 "quantize_int8_rowwise_large_bmg");
-        } else if (M == RowwiseQuantizeKrea2FFNDownBMGConfig::Rows &&
+        } else if ((
+#if defined(OMNI_XPU_ARCH_DG2)
+                       M >= 1024
+#else
+                       M == RowwiseQuantizeKrea2FFNDownBMGConfig::Rows
+#endif
+                   ) &&
                    K == RowwiseQuantizeKrea2FFNDownBMGConfig::Columns) {
             quantize_int8_rowwise_large_ptl_kernel<
                 bf16, RowwiseQuantizeKrea2FFNDownBMGConfig>(
@@ -971,7 +1022,7 @@ std::tuple<torch::Tensor, torch::Tensor> quantize_int8_rowwise_fused(
             scales.data_ptr<float>(),
             M, K, x.device()
         );
-#if defined(OMNI_XPU_ARCH_PTL_H) || defined(OMNI_XPU_ARCH_BMG)
+#if defined(OMNI_XPU_ARCH_PTL_H) || defined(OMNI_XPU_ARCH_BMG) || defined(OMNI_XPU_ARCH_DG2)
         }
 #endif
     } else if (x.scalar_type() == torch::kHalf) {
