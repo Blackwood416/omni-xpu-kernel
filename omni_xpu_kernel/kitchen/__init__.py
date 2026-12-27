@@ -17,6 +17,13 @@ def supports_decode_attention() -> bool:
         return False
 
 
+def supports_decode_tree_merge() -> bool:
+    try:
+        return hasattr(_load_extension().kitchen, "decode_tree_merge")
+    except (AttributeError, ImportError):
+        return False
+
+
 def supports_int8_decode() -> bool:
     try:
         native = _load_extension().kitchen
@@ -108,6 +115,17 @@ def decode_step_merge(out: torch.Tensor, lse: torch.Tensor, q: torch.Tensor,
         _load_extension().kitchen.decode_step_merge(out, lse, q, k, v, merged)
 
 
+@compile_op("kitchen_decode_tree_merge", _meta.void, mutates_args=("merged",))
+def decode_tree_merge(out: torch.Tensor, lse: torch.Tensor, q: torch.Tensor,
+                      k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor,
+                      merged: torch.Tensor) -> None:
+    """Merge verify-tree rows selected by int32 bitmask into prefix attention."""
+    if torch.compiler.is_compiling():
+        torch.ops.omni_xpu.kitchen_decode_tree_merge(out, lse, q, k, v, mask, merged)
+    else:
+        _load_extension().kitchen.decode_tree_merge(out, lse, q, k, v, mask, merged)
+
+
 def supports_deltanet_conv_step() -> bool:
     try:
         return hasattr(_load_extension().kitchen, "deltanet_conv_step")
@@ -118,6 +136,13 @@ def supports_deltanet_conv_step() -> bool:
 def supports_gated_delta_decode_fused() -> bool:
     try:
         return hasattr(_load_extension().kitchen, "gated_delta_decode_fused")
+    except (AttributeError, ImportError):
+        return False
+
+
+def supports_group_norm_stats3d() -> bool:
+    try:
+        return hasattr(_load_extension().kitchen, "group_norm_stats3d")
     except (AttributeError, ImportError):
         return False
 
@@ -263,6 +288,19 @@ def gemv_awq_w4a16(
     return _load_extension().kitchen.gemv_awq_w4a16(*args)
 
 
+@compile_op("kitchen_group_norm_stats3d", _meta.kitchen_group_norm_stats3d)
+def group_norm_stats3d(
+    input: torch.Tensor,
+    groups: int = 32,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Compute per-frame GroupNorm (mean, rstd) statistics on XPU."""
+    args = (input, groups, eps)
+    if torch.compiler.is_compiling():
+        return torch.ops.omni_xpu.kitchen_group_norm_stats3d(*args)
+    return _load_extension().kitchen.group_norm_stats3d(*args)
+
+
 @compile_op("kitchen_group_norm_silu_pad3d", _meta.kitchen_group_norm_pad)
 def group_norm_silu_pad3d(
     input: torch.Tensor,
@@ -273,15 +311,21 @@ def group_norm_silu_pad3d(
     pad: list[int] | None = None,
     silu: bool = True,
     zero_pad: bool = False,
+    stats: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run per-frame GroupNorm, optional SiLU, and causal 3D padding."""
-    args = (input, weight, bias, groups, eps,
-            [0, 0, 0, 0, 0] if pad is None else list(pad), silu,
-            zero_pad)
-    if not supports_group_norm_silu_pad3d_out():
-        if zero_pad:
-            raise RuntimeError("Omni XPU zero_pad requires the updated native core")
-        args = args[:-1]
+    pad_list = [0, 0, 0, 0, 0] if pad is None else list(pad)
+    if supports_group_norm_stats3d():
+        args = (input, weight, bias, groups, eps, pad_list, silu,
+                zero_pad, None, stats)
+    else:
+        if stats is not None:
+            raise RuntimeError("Omni XPU group_norm stats requires the updated native core")
+        args = (input, weight, bias, groups, eps, pad_list, silu, zero_pad)
+        if not supports_group_norm_silu_pad3d_out():
+            if zero_pad:
+                raise RuntimeError("Omni XPU zero_pad requires the updated native core")
+            args = args[:-1]
     if torch.compiler.is_compiling():
         return torch.ops.omni_xpu.kitchen_group_norm_silu_pad3d(*args)
     return _load_extension().kitchen.group_norm_silu_pad3d(*args)
@@ -301,9 +345,15 @@ def group_norm_silu_pad3d_out(
     silu: bool,
     zero_pad: bool,
     out: torch.Tensor,
+    stats: torch.Tensor | None = None,
 ) -> None:
     """Write native per-frame GroupNorm, SiLU and padding into out."""
-    args = (input, weight, bias, groups, eps, list(pad), silu, zero_pad, out)
+    if supports_group_norm_stats3d():
+        args = (input, weight, bias, groups, eps, list(pad), silu, zero_pad, out, stats)
+    else:
+        if stats is not None:
+            raise RuntimeError("Omni XPU group_norm stats requires the updated native core")
+        args = (input, weight, bias, groups, eps, list(pad), silu, zero_pad, out)
     if torch.compiler.is_compiling():
         torch.ops.omni_xpu.kitchen_group_norm_silu_pad3d_out(*args)
     else:
@@ -451,9 +501,12 @@ __all__ = [
     "supports_int8_decode",
     "decode_attention",
     "decode_step_merge",
+    "decode_tree_merge",
     "supports_decode_attention",
+    "supports_decode_tree_merge",
     "deltanet_conv_step",
     "gated_delta_decode_fused",
+    "group_norm_stats3d",
     "group_norm_silu_pad3d",
     "group_norm_silu_pad3d_out",
     "fp16_linear",
@@ -466,6 +519,7 @@ __all__ = [
     "scaled_residual",
     "supports_deltanet_conv_step",
     "supports_gated_delta_decode_fused",
+    "supports_group_norm_stats3d",
     "supports_group_norm_silu_pad3d",
     "supports_group_norm_silu_pad3d_out",
     "supports_fp16_linear",

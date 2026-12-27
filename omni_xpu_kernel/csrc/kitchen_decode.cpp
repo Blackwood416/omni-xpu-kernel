@@ -35,11 +35,11 @@ void validate_qkv(const torch::Tensor& q, const torch::Tensor& k,
                 && v.scalar_type() == q.scalar_type(), "decode requires BF16 Q/K/V");
     TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.sizes() == k.sizes(),
                 "decode expects Q[B,H,S,D] and K/V[B,Hk,L,D]");
-    TORCH_CHECK(q.size(0) > 0 && q.size(1) > 0 && q.size(2) >= 1 && q.size(2) <= 8
+    TORCH_CHECK(q.size(0) > 0 && q.size(1) > 0 && q.size(2) >= 1 && q.size(2) <= 16
                 && k.size(1) > 0 && k.size(2) > 0 && k.size(0) == q.size(0)
                 && q.size(1) % k.size(1) == 0 && k.size(3) == q.size(3)
                 && (q.size(3) == 128 || q.size(3) == 256),
-                "decode requires B,H,Hk,L>0, 1<=S<=8, D=128/256 and H divisible by Hk");
+                "decode requires B,H,Hk,L>0, 1<=S<=16, D=128/256 and H divisible by Hk");
 }
 struct DenseReader {
     View Q,K,V;
@@ -66,7 +66,7 @@ struct Int8Reader {
 };
 template<typename Length,typename Reader> class DecodeChunks;
 template<typename Length,typename Reader> class DecodeCombine;
-class DecodeStepMerge;
+template<bool UseMask> class DecodeMerge;
 
 template<typename Length,typename Reader>
 void launch_decode(const torch::Tensor& q, const torch::Tensor& lengths,
@@ -211,43 +211,82 @@ std::vector<torch::Tensor> decode_quantized(torch::Tensor q,torch::Tensor qi,tor
     return {out,lse};
 }
 
-void decode_step_merge(torch::Tensor out, torch::Tensor lse, torch::Tensor q,
-    torch::Tensor k, torch::Tensor v, torch::Tensor merged) {
-    validate_qkv(q,k,v);
+namespace {
+template<bool UseMask>
+void launch_merge(const torch::Tensor& out, const torch::Tensor& lse,
+    const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+    const int32_t* mask_ptr, const torch::Tensor& merged, const char* label) {
     const int B=q.size(0), H=q.size(1), S=q.size(2), D=q.size(3), HK=k.size(1);
-    TORCH_CHECK(k.size(2)==S,"step merge requires S key/value rows");
-    TORCH_CHECK(out.sizes()==at::IntArrayRef({B,S,int64_t(H)*D}) && merged.sizes()==out.sizes()
-                && lse.sizes()==at::IntArrayRef({B,H,S}) && lse.scalar_type()==at::kFloat
-                && out.scalar_type()==q.scalar_type() && merged.scalar_type()==q.scalar_type()
-                && out.device()==q.device() && merged.device()==q.device() && lse.device()==q.device()
-                && out.is_contiguous() && merged.is_contiguous() && lse.is_contiguous(),
-                "step merge requires contiguous BF16 out/merged[B,S,H*D] and FP32 LSE[B,H,S]");
-    at::assert_no_internal_overlap(merged); at::assert_no_partial_overlap(merged,out);
-    for(const auto& input:{q,k,v,lse}) at::assert_no_overlap(merged,input);
     const auto Q=view(q), K=view(k), V=view(v);
     const BF16* prefix=static_cast<const BF16*>(out.data_ptr());
     BF16* dest=static_cast<BF16*>(merged.data_ptr());
     const float* ls=lse.data_ptr<float>(); const float scale=1.f/std::sqrt(float(D));
     auto submit=[&](sycl::handler& cgh) {
-        sycl::local_accessor<float,1> score(8,cgh);
-        cgh.parallel_for<DecodeStepMerge>(sycl::nd_range<1>(size_t(B)*H*S*WG,WG),
+        sycl::local_accessor<float,1> score(16,cgh);
+        cgh.parallel_for<DecodeMerge<UseMask>>(sycl::nd_range<1>(size_t(B)*H*S*WG,WG),
             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
-                const int index=it.get_group(0), t=it.get_local_id(0), lane=t%SG, row=t/SG;
+                const int index=it.get_group(0), t=it.get_local_id(0), lane=t%SG, warp=t/SG;
                 const int s=index%S, h=index/S%H, b=index/(S*H), kh=h/(H/HK);
-                float dot=0;
-                if(row<=s) for(int d=lane;d<D;d+=SG) dot+=Q.load(b,h,s,d)*K.load(b,kh,row,d);
-                dot=sycl::reduce_over_group(it.get_sub_group(),dot,sycl::plus<float>());
-                if(lane==0) score[row]=row<=s?dot*scale:-INFINITY;
+                const int32_t row_mask = UseMask ? mask_ptr[s] : 0;
+                for(int row=warp; row<S; row+=WG/SG) {
+                    const bool allowed = UseMask ? (((row_mask >> row) & 1) != 0) : (row <= s);
+                    float dot=0.f;
+                    if(allowed) for(int d=lane;d<D;d+=SG) dot+=Q.load(b,h,s,d)*K.load(b,kh,row,d);
+                    dot=sycl::reduce_over_group(it.get_sub_group(),dot,sycl::plus<float>());
+                    if(lane==0) score[row]=allowed?dot*scale:-INFINITY;
+                }
                 it.barrier(sycl::access::fence_space::local_space);
                 if(t>=D) return;
-                float m=ls[index]; for(int i=0;i<=s;++i) m=sycl::fmax(m,score[i]);
-                const float wp=ls[index]==-INFINITY?0.f:sycl::exp(ls[index]-m);
+                float m=ls[index];
+                for(int i=0;i<S;++i) {
+                    if(!UseMask && i>s) break;
+                    m=sycl::fmax(m,score[i]);
+                }
+                const float wp=(ls[index]==-INFINITY)?0.f:sycl::exp(ls[index]-m);
                 const int64_t pos=((int64_t(b)*S+s)*H+h)*D+t;
-                float sum=wp, value=wp>0?wp*float(prefix[pos]):0.f;
-                for(int i=0;i<=s;++i) { const float w=sycl::exp(score[i]-m); sum+=w; value+=w*V.load(b,kh,i,t); }
-                dest[pos]=BF16(value/sum);
+                float sum=wp, value=wp>0.f?wp*float(prefix[pos]):0.f;
+                for(int i=0;i<S;++i) {
+                    if(!UseMask && i>s) break;
+                    if(score[i]==-INFINITY) continue;
+                    const float w=sycl::exp(score[i]-m);
+                    sum+=w; value+=w*V.load(b,kh,i,t);
+                }
+                dest[pos]=BF16(sum>0.f?value/sum:0.f);
             });
     };
-    utils::submit_kernel(submit,q.device(),"kitchen_decode_step_merge");
+    utils::submit_kernel(submit,q.device(),label);
+}
+
+void validate_merge_io(const torch::Tensor& out, const torch::Tensor& lse,
+    const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+    const torch::Tensor& merged, const char* label) {
+    validate_qkv(q,k,v);
+    const int B=q.size(0), H=q.size(1), S=q.size(2), D=q.size(3);
+    TORCH_CHECK(k.size(2)==S,label," requires S key/value rows");
+    TORCH_CHECK(out.sizes()==at::IntArrayRef({B,S,int64_t(H)*D}) && merged.sizes()==out.sizes()
+                && lse.sizes()==at::IntArrayRef({B,H,S}) && lse.scalar_type()==at::kFloat
+                && out.scalar_type()==q.scalar_type() && merged.scalar_type()==q.scalar_type()
+                && out.device()==q.device() && merged.device()==q.device() && lse.device()==q.device()
+                && out.is_contiguous() && merged.is_contiguous() && lse.is_contiguous(),
+                label," requires contiguous BF16 out/merged[B,S,H*D] and FP32 LSE[B,H,S]");
+    at::assert_no_internal_overlap(merged); at::assert_no_partial_overlap(merged,out);
+    for(const auto& input:{q,k,v,lse}) at::assert_no_overlap(merged,input);
+}
+}
+
+void decode_step_merge(torch::Tensor out, torch::Tensor lse, torch::Tensor q,
+    torch::Tensor k, torch::Tensor v, torch::Tensor merged) {
+    validate_merge_io(out,lse,q,k,v,merged,"step merge");
+    launch_merge<false>(out,lse,q,k,v,nullptr,merged,"kitchen_decode_step_merge");
+}
+
+void decode_tree_merge(torch::Tensor out, torch::Tensor lse, torch::Tensor q,
+    torch::Tensor k, torch::Tensor v, torch::Tensor mask, torch::Tensor merged) {
+    validate_merge_io(out,lse,q,k,v,merged,"tree merge");
+    TORCH_CHECK(mask.device()==q.device() && mask.scalar_type()==at::kInt
+                && mask.dim()==1 && mask.size(0)==q.size(2) && mask.is_contiguous(),
+                "tree merge mask must be contiguous XPU int32 [S]");
+    at::assert_no_overlap(merged,mask);
+    launch_merge<true>(out,lse,q,k,v,mask.data_ptr<int32_t>(),merged,"kitchen_decode_tree_merge");
 }
 }

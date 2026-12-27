@@ -34,11 +34,14 @@ namespace kitchen {
         torch::Tensor state, int64_t key_dim, int64_t key_heads, double scale,
         torch::Tensor z, torch::Tensor norm_weight, double eps,
         std::optional<torch::Tensor> snapshots);
+    torch::Tensor group_norm_stats3d(
+        torch::Tensor input, int64_t groups, double eps);
     torch::Tensor group_norm_silu_pad3d(
         torch::Tensor input, std::optional<torch::Tensor> weight,
         std::optional<torch::Tensor> bias, int64_t groups, double eps,
         std::vector<int64_t> pad, bool silu, bool zero_pad,
-        std::optional<torch::Tensor> out);
+        std::optional<torch::Tensor> out,
+        std::optional<torch::Tensor> stats);
     torch::Tensor fp16_linear(
         torch::Tensor input, torch::Tensor weight,
         std::optional<torch::Tensor> bias,
@@ -1058,6 +1061,9 @@ PYBIND11_MODULE(_C, m) {
         py::arg("q"), py::arg("k"), py::arg("v"), py::arg("lengths"), py::arg("causal")=true);
     kitchen.def("decode_step_merge", &omni_xpu::kitchen::decode_step_merge,
         py::arg("out"), py::arg("lse"), py::arg("q"), py::arg("k"), py::arg("v"), py::arg("merged"));
+    kitchen.def("decode_tree_merge", &omni_xpu::kitchen::decode_tree_merge,
+        py::arg("out"), py::arg("lse"), py::arg("q"), py::arg("k"), py::arg("v"),
+        py::arg("mask"), py::arg("merged"));
     kitchen.def("int8_decode_update", &omni_xpu::kitchen::int8_decode_update);
     kitchen.def("int8_decode", &omni_xpu::kitchen::int8_decode);
     kitchen.def("deltanet_conv_deferred", &omni_xpu::kitchen::deltanet_conv_deferred);
@@ -1085,6 +1091,11 @@ PYBIND11_MODULE(_C, m) {
         py::arg("zeros"), py::arg("bias") = py::none(),
         py::arg("group_size") = 64);
     kitchen.def(
+        "group_norm_stats3d",
+        &omni_xpu::kitchen::group_norm_stats3d,
+        "Per-frame GroupNorm (mean, rstd) statistics on XPU",
+        py::arg("input"), py::arg("groups") = 32, py::arg("eps") = 1e-6);
+    kitchen.def(
         "group_norm_silu_pad3d",
         &omni_xpu::kitchen::group_norm_silu_pad3d,
         "Per-frame GroupNorm, SiLU and reflect/zero padding on XPU",
@@ -1093,14 +1104,16 @@ PYBIND11_MODULE(_C, m) {
         py::arg("eps") = 1e-6,
         py::arg("pad") = std::vector<int64_t>{0, 0, 0, 0, 0},
         py::arg("silu") = true, py::arg("zero_pad") = false,
-        py::arg("out") = py::none());
+        py::arg("out") = py::none(),
+        py::arg("stats") = py::none());
     kitchen.def(
         "group_norm_silu_pad3d_out",
         &omni_xpu::kitchen::group_norm_silu_pad3d,
         "Write per-frame GroupNorm, SiLU and padding to an XPU output view",
         py::arg("input"), py::arg("weight"), py::arg("bias"),
         py::arg("groups"), py::arg("eps"), py::arg("pad"),
-        py::arg("silu"), py::arg("zero_pad"), py::arg("out"));
+        py::arg("silu"), py::arg("zero_pad"), py::arg("out"),
+        py::arg("stats") = py::none());
     kitchen.def(
         "fp16_linear", &omni_xpu::kitchen::fp16_linear,
         "FP16 XPU linear with native bias and scaled-residual epilogue",
